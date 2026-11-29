@@ -1,13 +1,23 @@
 
+# Автоматическая проверка безопасности RestSharp
 name: CodeQL Security Gate
 
-on:
+# События запуска
+'on':
+  # Проверка при изменении основной ветки
   push:
-    branches: [dev]
+    branches:
+      - dev
+
+  # Проверка Pull Request в dev
   pull_request:
-    branches: [dev]
+    branches:
+      - dev
+
+  # Возможность ручного запуска
   workflow_dispatch:
 
+# Разрешения GitHub Actions
 permissions:
   contents: read
   security-events: write
@@ -18,11 +28,13 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Загружаем исходники и историю Git
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # 2. Инициализируем CodeQL для C#
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
@@ -30,69 +42,187 @@ jobs:
           build-mode: none
           queries: security-and-quality
 
+      # 3. Выполняем SAST-анализ
       - name: Analyze
-        id: codeql
         uses: github/codeql-action/analyze@v4
         with:
           output: codeql-results
 
-      - name: Security Gate - check new CWE findings
+      # 4. Проверяем результаты анализа
+      # Только для Pull Request
+      - name: Security Gate - check CWE findings
         if: github.event_name == 'pull_request'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          SARIF_DIR: ${{ steps.codeql.outputs.sarif-output }}
+          SARIF_DIR: codeql-results
+
         run: |
           python3 - <<'PY'
           import json
           import os
+          import re
           import subprocess
           import sys
           from pathlib import Path
+          from urllib.parse import unquote, urlparse
 
-          changed = set(subprocess.check_output(
-              ["git", "diff", "--name-only",
-               os.environ["BASE_SHA"], "HEAD"],
+          # Папка с отчётами CodeQL
+          sarif_dir = Path(os.environ["SARIF_DIR"])
+          sarif_files = list(sarif_dir.rglob("*.sarif"))
+
+          print(f"SARIF files found: {len(sarif_files)}")
+
+          # Не разрешаем зелёный статус без отчёта
+          if not sarif_files:
+              sys.exit("SECURITY GATE ERROR: SARIF not found")
+
+          # Получаем diff относительно целевой ветки
+          diff = subprocess.check_output(
+              [
+                  "git", "diff",
+                  "--unified=0",
+                  os.environ["BASE_SHA"],
+                  "HEAD",
+                  "--", "*.cs"
+              ],
               text=True
-          ).splitlines())
+          )
 
-          findings = []
+          # Извлекаем добавленные строки каждого файла
+          added_lines = {}
+          current_file = None
 
-          for file in Path(os.environ["SARIF_DIR"]).rglob("*.sarif"):
-              data = json.loads(file.read_text(encoding="utf-8"))
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  current_file = line[6:]
+                  added_lines.setdefault(current_file, set())
+
+              elif line.startswith("@@") and current_file:
+                  match = re.search(
+                      r"\+(\d+)(?:,(\d+))?",
+                      line
+                  )
+
+                  if match:
+                      start = int(match.group(1))
+                      count = int(match.group(2) or 1)
+
+                      added_lines[current_file].update(
+                          range(start, start + count)
+                      )
+
+          print(f"Changed C# files: {list(added_lines)}")
+
+          total = 0
+          violations = []
+
+          # Читаем SARIF
+          for sarif_file in sarif_files:
+              data = json.loads(
+                  sarif_file.read_text(encoding="utf-8")
+              )
 
               for run in data.get("runs", []):
                   rules = {
                       rule["id"]: rule
-                      for rule in run["tool"]["driver"].get("rules", [])
+                      for rule in run.get("tool", {})
+                          .get("driver", {})
+                          .get("rules", [])
                   }
 
                   for result in run.get("results", []):
-                      rule_id = result["ruleId"]
+                      total += 1
+
+                      rule_id = result.get("ruleId", "")
                       rule = rules.get(rule_id, {})
                       props = rule.get("properties", {})
+
                       tags = props.get("tags", [])
+                      cwes = [
+                          tag for tag in tags
+                          if "cwe-" in tag.lower()
+                      ]
 
-                      severity = props.get("problem.severity", "")
-                      is_cwe = any("cwe-" in tag for tag in tags)
+                      # Уровень серьёзности
+                      severity = props.get(
+                          "problem.severity",
+                          result.get("level", "warning")
+                      )
 
-                      if not is_cwe or severity not in ("warning", "error"):
+                      # Отбираем предупреждения с CWE.
+                      # Дополнительно явно проверяем
+                      # cs/local-not-disposed (тест CWE-404).
+                      is_test_rule = (
+                          rule_id == "cs/local-not-disposed"
+                      )
+
+                      if not cwes and not is_test_rule:
+                          continue
+
+                      # Для тестового правила принимаем
+                      # любой уровень серьёзности.
+                      if (
+                          not is_test_rule
+                          and severity not in ("warning", "error")
+                      ):
                           continue
 
                       for loc in result.get("locations", []):
-                          physical = loc.get("physicalLocation", {})
-                          path = physical.get("artifactLocation", {}).get("uri", "")
-                          line = physical.get("region", {}).get("startLine", "?")
+                          physical = loc.get(
+                              "physicalLocation", {}
+                          )
 
-                          if path in changed:
-                              findings.append(f"{path}:{line} — {rule_id}")
-                              break
+                          artifact = physical.get(
+                              "artifactLocation", {}
+                          )
 
-          if findings:
+                          uri = artifact.get("uri", "")
+                          parsed = urlparse(uri)
+                          path = unquote(parsed.path or uri)
+
+                          # Приводим путь к виду из Git
+                          path = path.replace("\\", "/")
+                          path = path.removeprefix("./")
+
+                          region = physical.get("region", {})
+                          line_number = region.get("startLine")
+
+                          if line_number is None:
+                              continue
+
+                          # Сопоставляем путь из SARIF
+                          # с изменённым файлом
+                          for changed_file, lines in added_lines.items():
+
+                              matches_file = (
+                                  path == changed_file
+                                  or path.endswith("/" + changed_file)
+                              )
+
+                              if (
+                                  matches_file
+                                  and line_number in lines
+                              ):
+                                  violations.append(
+                                      f"{changed_file}:{line_number}"
+                                      f" - {rule_id}"
+                                      f" - {', '.join(cwes)}"
+                                  )
+                                  break
+
+          print(f"Total CodeQL findings: {total}")
+          print(f"Security Gate violations: {len(violations)}")
+
+          # Красный статус при нарушениях
+          if violations:
               print("SECURITY GATE FAILED")
-              for finding in findings:
-                  print(finding)
+
+              for violation in violations:
+                  print(f"FOUND: {violation}")
+
               sys.exit(1)
 
+          # Зелёный статус при отсутствии нарушений
           print("SECURITY GATE PASSED")
           PY

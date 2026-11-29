@@ -1,14 +1,40 @@
+
+# Автоматическая проверка безопасности RestSharp
+name: CodeQL Security Gate
+
+# События запуска
+'on':
+  # Проверка при изменении основной ветки
+  push:
+    branches:
+      - dev
+
+  # Проверка Pull Request в dev
+  pull_request:
+    branches:
+      - dev
+
+  # Возможность ручного запуска
+  workflow_dispatch:
+
+# Разрешения GitHub Actions
+permissions:
+  contents: read
+  security-events: write
+
 jobs:
   security:
     name: CodeQL SAST
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Загружаем исходники и историю Git
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # 2. Инициализируем CodeQL для C#
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
@@ -16,53 +42,86 @@ jobs:
           build-mode: none
           queries: security-and-quality
 
+      # 3. Выполняем SAST-анализ
       - name: Analyze
-        id: codeql
         uses: github/codeql-action/analyze@v4
         with:
           output: codeql-results
 
+      # 4. Проверяем результаты анализа
+      # Только для Pull Request
       - name: Security Gate - check CWE findings
         if: github.event_name == 'pull_request'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           SARIF_DIR: codeql-results
+
         run: |
           python3 - <<'PY'
           import json
           import os
+          import re
           import subprocess
           import sys
           from pathlib import Path
-          from urllib.parse import unquote
+          from urllib.parse import unquote, urlparse
 
-          # Находим SARIF-отчёты.
-          directory = Path(os.environ["SARIF_DIR"])
-          files = list(directory.rglob("*.sarif"))
+          # Папка с отчётами CodeQL
+          sarif_dir = Path(os.environ["SARIF_DIR"])
+          sarif_files = list(sarif_dir.rglob("*.sarif"))
 
-          print(f"SARIF directory: {directory}")
-          print(f"SARIF files found: {len(files)}")
+          print(f"SARIF files found: {len(sarif_files)}")
 
-          # Если отчёта нет, проверка НЕ должна быть зелёной.
-          if not files:
-              sys.exit("SECURITY GATE ERROR: SARIF report not found")
+          # Не разрешаем зелёный статус без отчёта
+          if not sarif_files:
+              sys.exit("SECURITY GATE ERROR: SARIF not found")
 
-          # Получаем файлы, изменённые в Pull Request.
-          base = os.environ["BASE_SHA"]
-          changed = set(subprocess.check_output(
-              ["git", "diff", "--name-only", base, "HEAD"],
+          # Получаем diff относительно целевой ветки
+          diff = subprocess.check_output(
+              [
+                  "git", "diff",
+                  "--unified=0",
+                  os.environ["BASE_SHA"],
+                  "HEAD",
+                  "--", "*.cs"
+              ],
               text=True
-          ).splitlines())
+          )
 
-          print(f"Changed files: {sorted(changed)}")
+          # Извлекаем добавленные строки каждого файла
+          added_lines = {}
+          current_file = None
+
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  current_file = line[6:]
+                  added_lines.setdefault(current_file, set())
+
+              elif line.startswith("@@") and current_file:
+                  match = re.search(
+                      r"\+(\d+)(?:,(\d+))?",
+                      line
+                  )
+
+                  if match:
+                      start = int(match.group(1))
+                      count = int(match.group(2) or 1)
+
+                      added_lines[current_file].update(
+                          range(start, start + count)
+                      )
+
+          print(f"Changed C# files: {list(added_lines)}")
 
           total = 0
-          findings = []
+          violations = []
 
-          # Читаем каждый SARIF-файл.
-          for file in files:
-              data = json.loads(file.read_text(encoding="utf-8"))
+          # Читаем SARIF
+          for sarif_file in sarif_files:
+              data = json.loads(
+                  sarif_file.read_text(encoding="utf-8")
+              )
 
               for run in data.get("runs", []):
                   rules = {
@@ -76,47 +135,94 @@ jobs:
                       total += 1
 
                       rule_id = result.get("ruleId", "")
-                      props = rules.get(rule_id, {}).get("properties", {})
+                      rule = rules.get(rule_id, {})
+                      props = rule.get("properties", {})
 
                       tags = props.get("tags", [])
+                      cwes = [
+                          tag for tag in tags
+                          if "cwe-" in tag.lower()
+                      ]
+
+                      # Уровень серьёзности
                       severity = props.get(
                           "problem.severity",
                           result.get("level", "warning")
                       )
 
-                      # Отбираем CWE с серьёзностью warning/error.
-                      if not any("cwe-" in t.lower() for t in tags):
+                      # Отбираем предупреждения с CWE.
+                      # Дополнительно явно проверяем
+                      # cs/local-not-disposed (тест CWE-404).
+                      is_test_rule = (
+                          rule_id == "cs/local-not-disposed"
+                      )
+
+                      if not cwes and not is_test_rule:
                           continue
 
-                      if severity not in ("warning", "error"):
+                      # Для тестового правила принимаем
+                      # любой уровень серьёзности.
+                      if (
+                          not is_test_rule
+                          and severity not in ("warning", "error")
+                      ):
                           continue
 
-                      # Проверяем расположение предупреждения.
                       for loc in result.get("locations", []):
-                          physical = loc.get("physicalLocation", {})
-                          uri = physical.get(
+                          physical = loc.get(
+                              "physicalLocation", {}
+                          )
+
+                          artifact = physical.get(
                               "artifactLocation", {}
-                          ).get("uri", "")
+                          )
 
-                          path = unquote(uri).removeprefix("./")
-                          line = physical.get(
-                              "region", {}
-                          ).get("startLine", "?")
+                          uri = artifact.get("uri", "")
+                          parsed = urlparse(uri)
+                          path = unquote(parsed.path or uri)
 
-                          if path in changed:
-                              findings.append(
-                                  f"{path}:{line} — {rule_id}"
+                          # Приводим путь к виду из Git
+                          path = path.replace("\\", "/")
+                          path = path.removeprefix("./")
+
+                          region = physical.get("region", {})
+                          line_number = region.get("startLine")
+
+                          if line_number is None:
+                              continue
+
+                          # Сопоставляем путь из SARIF
+                          # с изменённым файлом
+                          for changed_file, lines in added_lines.items():
+
+                              matches_file = (
+                                  path == changed_file
+                                  or path.endswith("/" + changed_file)
                               )
-                              break
+
+                              if (
+                                  matches_file
+                                  and line_number in lines
+                              ):
+                                  violations.append(
+                                      f"{changed_file}:{line_number}"
+                                      f" - {rule_id}"
+                                      f" - {', '.join(cwes)}"
+                                  )
+                                  break
 
           print(f"Total CodeQL findings: {total}")
-          print(f"CWE findings in changed files: {len(findings)}")
+          print(f"Security Gate violations: {len(violations)}")
 
-          for finding in findings:
-              print(f"FOUND: {finding}")
+          # Красный статус при нарушениях
+          if violations:
+              print("SECURITY GATE FAILED")
 
-          if findings:
-              sys.exit("SECURITY GATE FAILED")
+              for violation in violations:
+                  print(f"FOUND: {violation}")
 
+              sys.exit(1)
+
+          # Зелёный статус при отсутствии нарушений
           print("SECURITY GATE PASSED")
           PY

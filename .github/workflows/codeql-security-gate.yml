@@ -1,47 +1,10 @@
 
-name: CodeQL Security Gate
-
-on:
-  push:
-    branches: [dev]
-  pull_request:
-    branches: [dev]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  security-events: write
-
-jobs:
-  security:
-    name: CodeQL SAST
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4
-        with:
-          languages: csharp
-          build-mode: none
-          queries: security-and-quality
-
-      - name: Analyze
-        id: codeql
-        uses: github/codeql-action/analyze@v4
-        with:
-          output: codeql-results
-
-      - name: Security Gate - check new CWE findings
+      - name: Security Gate - check CWE findings
         if: github.event_name == 'pull_request'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          SARIF_DIR: ${{ steps.codeql.outputs.sarif-output }}
+          SARIF_DIR: codeql-results
         run: |
           python3 - <<'PY'
           import json
@@ -49,50 +12,88 @@ jobs:
           import subprocess
           import sys
           from pathlib import Path
+          from urllib.parse import unquote
 
+          # Находим SARIF-отчёты.
+          directory = Path(os.environ["SARIF_DIR"])
+          files = list(directory.rglob("*.sarif"))
+
+          print(f"SARIF directory: {directory}")
+          print(f"SARIF files found: {len(files)}")
+
+          # Если отчёта нет, проверка НЕ должна быть зелёной.
+          if not files:
+              sys.exit("SECURITY GATE ERROR: SARIF report not found")
+
+          # Получаем файлы, изменённые в Pull Request.
+          base = os.environ["BASE_SHA"]
           changed = set(subprocess.check_output(
-              ["git", "diff", "--name-only",
-               os.environ["BASE_SHA"], "HEAD"],
+              ["git", "diff", "--name-only", base, "HEAD"],
               text=True
           ).splitlines())
 
+          print(f"Changed files: {sorted(changed)}")
+
+          total = 0
           findings = []
 
-          for file in Path(os.environ["SARIF_DIR"]).rglob("*.sarif"):
+          # Читаем каждый SARIF-файл.
+          for file in files:
               data = json.loads(file.read_text(encoding="utf-8"))
 
               for run in data.get("runs", []):
                   rules = {
                       rule["id"]: rule
-                      for rule in run["tool"]["driver"].get("rules", [])
+                      for rule in run.get("tool", {})
+                          .get("driver", {})
+                          .get("rules", [])
                   }
 
                   for result in run.get("results", []):
-                      rule_id = result["ruleId"]
-                      rule = rules.get(rule_id, {})
-                      props = rule.get("properties", {})
+                      total += 1
+
+                      rule_id = result.get("ruleId", "")
+                      props = rules.get(rule_id, {}).get("properties", {})
+
                       tags = props.get("tags", [])
+                      severity = props.get(
+                          "problem.severity",
+                          result.get("level", "warning")
+                      )
 
-                      severity = props.get("problem.severity", "")
-                      is_cwe = any("cwe-" in tag for tag in tags)
-
-                      if not is_cwe or severity not in ("warning", "error"):
+                      # Отбираем CWE с серьёзностью warning/error.
+                      if not any("cwe-" in t.lower() for t in tags):
                           continue
 
+                      if severity not in ("warning", "error"):
+                          continue
+
+                      # Проверяем расположение предупреждения.
                       for loc in result.get("locations", []):
                           physical = loc.get("physicalLocation", {})
-                          path = physical.get("artifactLocation", {}).get("uri", "")
-                          line = physical.get("region", {}).get("startLine", "?")
+                          uri = physical.get(
+                              "artifactLocation", {}
+                          ).get("uri", "")
+
+                          path = unquote(uri).removeprefix("./")
+                          line = physical.get(
+                              "region", {}
+                          ).get("startLine", "?")
 
                           if path in changed:
-                              findings.append(f"{path}:{line} — {rule_id}")
+                              findings.append(
+                                  f"{path}:{line} — {rule_id}"
+                              )
                               break
 
+          print(f"Total CodeQL findings: {total}")
+          print(f"CWE findings in changed files: {len(findings)}")
+
+          for finding in findings:
+              print(f"FOUND: {finding}")
+
           if findings:
-              print("SECURITY GATE FAILED")
-              for finding in findings:
-                  print(finding)
-              sys.exit(1)
+              sys.exit("SECURITY GATE FAILED")
 
           print("SECURITY GATE PASSED")
           PY
